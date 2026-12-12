@@ -39,7 +39,14 @@
     Path to a new CSV in an existing, access-controlled directory.
     The script does not overwrite existing files.
 .PARAMETER InventoryOnly
-    Skips the beta report and exports directory and credential metadata only.
+    Skips the beta sign-in activity report. Can be combined with IncludeRisk.
+.PARAMETER IncludeRisk
+    Adds riskLookupStatus, riskLevel, riskState, riskDetail, riskLastUpdatedDateTime
+    (UTC), and riskIsProcessing from Microsoft Entra ID Protection (Graph v1.0).
+    Records are matched by service principal object ID, not application ID.
+    NoReportRecord means no matching record was returned, not that risk is absent.
+    Requires Workload ID Premium, the IdentityRiskyServicePrincipal.Read.All
+    delegated permission, and a supported role such as Security Reader.
 .PARAMETER UseDeviceCode
     Uses device-code authentication, only where tenant policy allows it.
 .NOTES
@@ -50,8 +57,12 @@
     UTF-8 CSV with BOM. Provided without support or warranty.
 .LINK
     https://learn.microsoft.com/en-us/graph/api/resources/serviceprincipalsigninactivity?view=graph-rest-beta
+.LINK
+    https://learn.microsoft.com/en-us/graph/api/identityprotectionroot-list-riskyserviceprincipals?view=graph-rest-1.0
 .EXAMPLE
     .\Export-EntraServicePrincipalActivity-PS51.ps1 -TenantId '00000000-0000-0000-0000-000000000001' -OutputPath "$env:LOCALAPPDATA\EntraServicePrincipalActivity.csv"
+.EXAMPLE
+    .\Export-EntraServicePrincipalActivity-PS51.ps1 -TenantId '00000000-0000-0000-0000-000000000001' -OutputPath "$env:LOCALAPPDATA\EntraServicePrincipalRisk.csv" -InventoryOnly -IncludeRisk
 #>
 [CmdletBinding()]
 param(
@@ -64,7 +75,9 @@ param(
 
     [switch]$InventoryOnly,
 
-    [switch]$UseDeviceCode
+    [switch]$UseDeviceCode,
+
+    [switch]$IncludeRisk
 )
 
 Set-StrictMode -Version Latest
@@ -243,6 +256,22 @@ function New-ServicePrincipalRow {
         $row["${group}LatestValidFromUtc"] = if ($null -ne $summary) { $summary.ValidFrom }
         $row["${group}NextExpiryUtc"] = if ($null -ne $summary) { $summary.NextExpiry }
     }
+    if ($IncludeRisk) {
+        $risk = $null
+        $riskStatus = 'NoReportRecord'
+        if ($Principal['id'] -and $riskById.TryGetValue($Principal['id'], [ref]$risk)) {
+            $riskStatus = 'Reported'
+        }
+        else {
+            $risk = @{}
+        }
+        $row.riskLookupStatus = $riskStatus
+        $row.riskLevel = Protect-CsvText $risk['riskLevel']
+        $row.riskState = Protect-CsvText $risk['riskState']
+        $row.riskDetail = Protect-CsvText $risk['riskDetail']
+        $row.riskLastUpdatedDateTime = Format-UtcDate (Convert-GraphDate $risk['riskLastUpdatedDateTime'] 'riskLastUpdatedDateTime')
+        $row.riskIsProcessing = $risk['isProcessing']
+    }
     return [pscustomobject]$row
 }
 
@@ -264,6 +293,7 @@ $jsonParser.MaxJsonLength = 16MB
 Import-Module Microsoft.Graph.Authentication -MinimumVersion 2.0 -ErrorAction Stop
 $scopes = @('Application.Read.All')
 if (-not $InventoryOnly) { $scopes += 'AuditLog.Read.All' }
+if ($IncludeRisk) { $scopes += 'IdentityRiskyServicePrincipal.Read.All' }
 $connection = @{
     TenantId = $TenantId.ToString(); Scopes = $scopes; ContextScope = 'Process'
     Environment = 'Global'; NoWelcome = $true
@@ -280,6 +310,17 @@ foreach ($scope in $scopes) {
 
 $started = [Diagnostics.Stopwatch]::StartNew()
 $asOf = [DateTimeOffset]::UtcNow
+$riskById = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+if ($IncludeRisk) {
+    Write-Verbose 'Reading service principal risk from Microsoft Entra ID Protection.'
+    $riskQuery = '$select=id,riskLevel,riskState,riskDetail,riskLastUpdatedDateTime,isProcessing'
+    Get-GraphItems '/v1.0/identityProtection/riskyServicePrincipals' $riskQuery |
+        ForEach-Object {
+            if (-not $_['id']) { throw 'Microsoft Graph returned a risk record without a service principal object ID.' }
+            $riskById[$_['id']] = $_
+        }
+}
+
 $activityByApp = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 if (-not $InventoryOnly) {
     Write-Verbose 'Reading service principal sign-in activity (Graph beta).'
