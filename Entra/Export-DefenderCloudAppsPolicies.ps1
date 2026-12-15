@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 5.1
 
 <#
 .SYNOPSIS
@@ -22,9 +22,9 @@
 .PARAMETER OutputDirectory
     Carpeta base de salida. Por defecto: LocalAppData\MDCA-PolicyExports.
 .EXAMPLE
-    pwsh -NoProfile -File .\Export-DefenderCloudAppsPolicies.ps1 -TenantId 00000000-0000-0000-0000-000000000001
+    powershell.exe -NoProfile -File .\Export-DefenderCloudAppsPolicies.ps1 -TenantId 00000000-0000-0000-0000-000000000001
 .EXAMPLE
-    pwsh -NoProfile -File .\Export-DefenderCloudAppsPolicies.ps1 -PortalOnly -DefenderExportPath '.\Policies.csv'
+    powershell.exe -NoProfile -File .\Export-DefenderCloudAppsPolicies.ps1 -PortalOnly -DefenderExportPath '.\Policies.csv'
 #>
 [CmdletBinding(DefaultParameterSetName = 'Graph')]
 param(
@@ -58,7 +58,23 @@ if ($PSCmdlet.ParameterSetName -eq 'Graph') {
     }
     Import-Module Microsoft.Graph.Authentication
     if (Get-MgContext) {
-        throw 'Ejecute el script en un proceso nuevo con pwsh -NoProfile -File para no cambiar la sesion actual de Graph.'
+        throw 'Ejecute el script en un proceso nuevo con powershell.exe -NoProfile -File (Windows PowerShell) o pwsh -NoProfile -File (PowerShell 7) para no cambiar la sesion actual de Graph.'
+    }
+
+    $jsonOptions = @{}
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Windows PowerShell no tiene -AsHashtable; el lector de .NET conserva las fechas ISO como texto.
+        Add-Type -AssemblyName System.Web.Extensions
+        $jsonReader = New-Object System.Web.Script.Serialization.JavaScriptSerializer -Property @{
+            MaxJsonLength  = [int]::MaxValue
+            RecursionLimit = 102
+        }
+    }
+    else {
+        $jsonOptions.AsHashtable = $true
+        if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+            $jsonOptions.DateKind = 'String'
+        }
     }
 
     $endpoint = 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies'
@@ -79,7 +95,12 @@ if ($PSCmdlet.ParameterSetName -eq 'Graph') {
             }
 
             $json = Invoke-MgGraphRequest -Method GET -Uri $uri -OutputType Json
-            $page = ConvertFrom-Json -InputObject $json -AsHashtable -DateKind String
+            $page = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                $jsonReader.DeserializeObject($json)
+            }
+            else {
+                ConvertFrom-Json -InputObject $json @jsonOptions
+            }
             if ($page.value -isnot [array]) {
                 throw 'Microsoft Graph no devolvio una coleccion de politicas valida.'
             }
@@ -124,6 +145,6 @@ $report = [ordered]@{
 }
 
 $reportPath = Join-Path $directory.FullName 'PolicyExport.json'
-ConvertTo-Json -InputObject $report -Depth 100 -WarningAction Stop |
-    Set-Content -LiteralPath $reportPath -Encoding utf8
+$reportJson = ConvertTo-Json -InputObject $report -Depth 100 -WarningAction Stop
+[System.IO.File]::WriteAllText($reportPath, $reportJson)
 Get-Item -LiteralPath $reportPath
