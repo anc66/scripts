@@ -1,0 +1,45 @@
+//CAP_GUID
+let PolicyId = "CAP_GUID";
+let PolicyIdTerm = tostring(split(PolicyId, "-")[-1]);
+SigninLogs
+| where TimeGenerated > ago(30m)
+| where ConditionalAccessPolicies has PolicyIdTerm
+| project
+ConditionalAccessPolicies,
+UserPrincipalName,
+AppDisplayName,
+Status,
+    IPAddress,
+    Location,
+    LocationDetails,
+    DeviceDetail
+| where ConditionalAccessPolicies != "[]"
+| where '' == '' or '' == UserPrincipalName
+| where "All users" == "All users" or UserPrincipalName has "All users"
+| where "All apps" == "All apps" or AppDisplayName has "All apps"
+| mv-expand ConditionalAccessPolicies
+| where ConditionalAccessPolicies["id"] == PolicyId
+| extend
+result = ConditionalAccessPolicies["result"],
+failureReason = tostring(Status["failureReason"])
+| project-away ConditionalAccessPolicies
+// filter by the result type selected
+// Total = any result type (the result type will contain the empty string "")
+// Success = result types containing "uccess" (includes "success" and "reportOnlySuccess")
+// Failure = result types containing "ailure" (includes "failure" and "reportOnlyFailure")
+// User action required = result types containing "nterrupt" (includes "interrupt" and "reportOnlyInterrupted")
+// Not applied = result types containing "ot" (includes "notApplied", "reportOnlyNotApplied", and "notEnabled")
+| extend filterResult = case("Total" == "Total", "", "Total" == "Success", "uccess", "Total" == "Failure", "ailure", "Total" == "User action required", "nterrupted", "ot")
+| where result contains filterResult
+| extend
+    City = tostring(LocationDetails.city),
+    CountryOrRegion = tostring(LocationDetails.countryOrRegion),
+    State = tostring(LocationDetails.state),
+    DevBrowser = tostring(DeviceDetail.browser),
+    DeviceId = tostring(DeviceDetail.deviceId),
+    DevIsCompliant = tobool(DeviceDetail.isCompliant),
+    DevIsManaged = tobool(DeviceDetail.isManaged),
+    DevOS = tostring(DeviceDetail.operatingSystem)
+| project UserPrincipalName, AppDisplayName, IPAddress, Location, DevBrowser, DeviceId, DevIsCompliant, DevIsManaged, DevOS, City, CountryOrRegion, State
+| distinct *
+| order by UserPrincipalName asc
